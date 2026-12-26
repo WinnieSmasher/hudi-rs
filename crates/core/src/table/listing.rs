@@ -26,6 +26,7 @@ use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::builder::assemble_file_groups;
 use crate::file_group::log_file::LogFile;
+use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::LAKE_FORMAT_METADATA_DIRS;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
@@ -181,13 +182,19 @@ impl FileLister {
             .list_dirs(None)
             .await?
             .into_iter()
-            .filter(|dir| !LAKE_FORMAT_METADATA_DIRS.contains(&dir.as_str()))
+            // `.hoodie` is always Hudi's own directory. A partition named
+            // `_delta_log` or `metadata` is allowed, so only treat those as
+            // lake-format metadata unless the directory holds a Hudi
+            // partition metadata file.
+            .filter(|dir| dir != HUDI_METADATA_DIR)
             .collect();
 
         let parallelism = self.hudi_configs.get_or_default(ListingParallelism).into();
         let partition_paths =
             crate::util::concurrency::bounded_in_order(&top_level_dirs, parallelism, |dir| {
-                self.partitions_from(dir.clone(), false)
+                let inside_lake_format_metadata_dir =
+                    LAKE_FORMAT_METADATA_DIRS.contains(&dir.as_str());
+                self.partitions_from(dir.clone(), false, inside_lake_format_metadata_dir)
             })
             .await?;
         let partition_paths: Vec<String> = partition_paths.into_iter().flatten().collect();
@@ -204,25 +211,37 @@ impl FileLister {
 
     /// `dir` if it is a partition, and the partitions below it. A directory is
     /// one if it holds a partition metadata file, or if it has no
-    /// subdirectories and is not inside a partition.
+    /// subdirectories and is not inside a partition or a lake-format metadata
+    /// directory. Lake-format metadata directory names (`_delta_log` and
+    /// `metadata`) can still be partitions when they hold that file.
     ///
     /// Java requires that file, and does not look below a partition
     /// (`FileSystemBackedTableMetadata`), so it misses `2024/01` if `2024` is a
     /// partition too.
     #[async_recursion]
-    async fn partitions_from(&self, dir: String, inside_partition: bool) -> Result<Vec<String>> {
+    async fn partitions_from(
+        &self,
+        dir: String,
+        inside_partition: bool,
+        inside_lake_format_metadata_dir: bool,
+    ) -> Result<Vec<String>> {
         let (child_dirs, files) = self.storage.list_dir_and_file_names(&dir).await?;
         let has_metadata_file = files
             .iter()
             .any(|file| file.starts_with(PARTITION_METAFIELD_PREFIX));
         let mut partitions = Vec::new();
-        if has_metadata_file || (child_dirs.is_empty() && !inside_partition) {
+        if has_metadata_file
+            || (child_dirs.is_empty() && !inside_partition && !inside_lake_format_metadata_dir)
+        {
             partitions.push(dir.clone());
         }
         for child in child_dirs {
             let child = join_path_segments(&dir, &child);
             let inside_partition = inside_partition || has_metadata_file;
-            partitions.extend(self.partitions_from(child, inside_partition).await?);
+            partitions.extend(
+                self.partitions_from(child, inside_partition, inside_lake_format_metadata_dir)
+                    .await?,
+            );
         }
         Ok(partitions)
     }
@@ -444,6 +463,31 @@ mod test {
         partitions.sort();
         assert_eq!(partitions, ["2024", "2024/01", "2025/01", "2026/01"]);
         assert_eq!(counts.delimiter_lists(), 9, "the root and 8 directories");
+    }
+
+    #[tokio::test]
+    async fn partitions_named_metadata_and_delta_log_are_listed_with_marker() {
+        let temp_dir = tempdir().unwrap();
+        for file in [
+            ".hoodie/entry",
+            "metadata/.hoodie_partition_metadata",
+            "_delta_log/.hoodie_partition_metadata",
+        ] {
+            let file = temp_dir.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, []).unwrap();
+        }
+        let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), base_url.as_str()),
+            (PartitionFields.as_ref(), "partition"),
+        ]));
+        let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
+        let lister = FileLister::new(configs, storage, PartitionPruner::empty());
+
+        let mut partitions = lister.list_relevant_partition_paths().await.unwrap();
+        partitions.sort();
+        assert_eq!(partitions, ["_delta_log", "metadata"]);
     }
 
     #[tokio::test]
